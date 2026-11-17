@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field
 
 from . import storage as storage_mod
 from .db import connect, init_db
+from .diagnostics import DiagnosticsError, build_trace, read_artifact, trace_index
 from .storage import Storage
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB
@@ -402,6 +403,54 @@ def create_app(data_dir=None) -> FastAPI:
             filename=task["filename"],
             media_type="application/octet-stream",
         )
+
+    # ------------------------------------------------- diagnostics (ZIP+JSONL)
+    def published_task_or_error(task_id: str):
+        conn = connect(storage.db_path)
+        try:
+            task = get_task_or_404(conn, task_id)
+        finally:
+            conn.close()
+        if task["state"] != "published":
+            raise HTTPException(409, f"task is '{task['state']}'; not analyzable")
+        return task
+
+    def error_response(exc: DiagnosticsError) -> JSONResponse:
+        # Flat, self-describing body: never carries a partial result.
+        return JSONResponse(status_code=exc.status_code, content=exc.payload())
+
+    def load_records(task) -> list[dict]:
+        """Verify the registered artifact and parse records from it.
+
+        read_artifact either returns the complete set of records of one
+        verified byte stream or raises; it never yields partial output.
+        """
+        return read_artifact(
+            storage.published_path(task["id"]),
+            task["size"],
+            task["sha256"],
+        )
+
+    @app.get("/api/tasks/{task_id}/traces")
+    def list_traces(task_id: str):
+        task = published_task_or_error(task_id)
+        try:
+            traces = trace_index(load_records(task))
+        except DiagnosticsError as exc:
+            return error_response(exc)
+        return {
+            "task_id": task_id,
+            "artifact_verified": True,
+            "traces": traces,
+        }
+
+    @app.get("/api/tasks/{task_id}/traces/{trace_id}")
+    def get_trace(task_id: str, trace_id: str):
+        task = published_task_or_error(task_id)
+        try:
+            return build_trace(load_records(task), trace_id)
+        except DiagnosticsError as exc:
+            return error_response(exc)
 
     @app.get("/", response_class=HTMLResponse)
     def index_page():

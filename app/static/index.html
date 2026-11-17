@@ -33,6 +33,31 @@
   .msg.err { color: #c62828; } .msg.ok { color: #2e7d32; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
   a.dl { font-weight: 600; }
+  select { padding: 6px 8px; border-radius: 6px; border: 1px solid #8888;
+           font-family: ui-monospace, monospace; max-width: 100%; }
+  .trace-summary { margin: 8px 0; padding: 10px 12px; border-radius: 8px;
+                   background: #8881; font-size: .9rem; }
+  .trace-summary .warn { color: #b87a10; font-weight: 600; }
+  .trace-summary .bad { color: #c62828; font-weight: 600; }
+  .trace-summary ul { margin: 6px 0 0 18px; padding: 0; }
+  .tree { margin-top: 10px; overflow-x: auto; }
+  .tree ul { list-style: none; margin: 0; padding-left: 20px;
+             border-left: 1px dashed #8886; }
+  .tree > ul { padding-left: 0; border-left: 0; }
+  .tree li { margin: 6px 0; }
+  .evt { display: inline-block; border: 1px solid #8884; border-radius: 8px;
+         padding: 6px 10px; font-size: .85rem; max-width: 100%; }
+  .evt.err { border-color: #c62828; background: #c6282811; }
+  .evt.first { border-width: 2px; box-shadow: 0 0 0 2px #c6282844; }
+  .evt.incomplete { border-style: dashed; border-color: #b87a10; }
+  .evt .badges { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 2px; }
+  .tag { display: inline-block; padding: 0 7px; border-radius: 999px;
+         font-size: .72rem; font-weight: 700; }
+  .tag.first { background: #c62828; color: #fff; }
+  .tag.error { background: #c6282822; color: #c62828; border: 1px solid #c6282888; }
+  .tag.warn { background: #b87a1022; color: #b87a10; border: 1px solid #b87a1088; }
+  .tag.dim { background: #8882; color: inherit; }
+  .children-missing { color: #b87a10; font-size: .8rem; margin-top: 4px; }
 </style>
 </head>
 <body>
@@ -67,11 +92,29 @@
   <div id="taskList"></div>
 </section>
 
+<section>
+  <h2>追踪因果链分析（已发布 ZIP 诊断包）</h2>
+  <p class="muted">选择已发布的成品包及其中的 trace_id。分析前按登记的大小与 SHA-256 核验成品，
+  并解析同一份字节流；核验到文件变化、ZIP 损坏或累计解压超过 32 MiB 时不返回任何部分结果。
+  每条错误分支上最早的 status=error 事件会被标出；节点时钟可偏移，互不依赖的错误分支不判定唯一首发；
+  缺少父事件时会标明结论不完整。</p>
+  <div class="row">
+    <select id="traceTask"><option value="">选择已发布的包…</option></select>
+    <select id="traceId" disabled><option value="">选择 trace_id…</option></select>
+    <button id="traceBtn" disabled>分析</button>
+  </div>
+  <div id="traceMsg" class="msg"></div>
+  <div id="traceResult"></div>
+</section>
+
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
 const hexOf = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
 const fmtSize = n => n >= 1048576 ? (n/1048576).toFixed(2) + " MiB" : (n/1024).toFixed(1) + " KiB";
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmtTime = t => typeof t === "number" ? String(t) : esc(t);
 
 let pickedFile = null, pickedSha = null;
 
@@ -227,18 +270,21 @@ async function refreshTasks() {
       const card = taskCard(t);
       list.appendChild(card);
       if (t.total_chunks <= 2048) {
-        const st = await api("GET", `/api/tasks/${t.task_id}`);
         const grid = card.querySelector(`#grid-${t.task_id}`);
-        const got = new Set(st.received_chunks);
-        for (let i = 0; i < st.total_chunks; i++) {
-          const c = document.createElement("div");
-          c.className = "cell" + (got.has(i) ? " got" : "");
-          c.id = `cell-${t.task_id}-${i}`;
-          c.title = `分块 ${i}` + (got.has(i) ? "（已收）" : "（缺失）");
-          grid.appendChild(c);
-        }
+        try {
+          const st = await api("GET", `/api/tasks/${t.task_id}`);
+          const got = new Set(st.received_chunks);
+          for (let i = 0; i < st.total_chunks; i++) {
+            const c = document.createElement("div");
+            c.className = "cell" + (got.has(i) ? " got" : "");
+            c.id = `cell-${t.task_id}-${i}`;
+            c.title = `分块 ${i}` + (got.has(i) ? "（已收）" : "（缺失）");
+            grid.appendChild(c);
+          }
+        } catch (e) { /* 分块网格仅为辅助展示，失败不影响任务卡片 */ }
       }
     }
+    traceTaskOptions(tasks);
   } catch (e) {
     list.textContent = "加载失败: " + e.message;
   }
@@ -246,6 +292,146 @@ async function refreshTasks() {
 
 $("refreshBtn").onclick = refreshTasks;
 refreshTasks();
+
+// ---------------------------------------------------------- trace analysis
+function traceTaskOptions(tasks) {
+  const sel = $("traceTask");
+  const current = sel.value;
+  sel.innerHTML = '<option value="">选择已发布的包…</option>';
+  for (const t of tasks.filter(t => t.state === "published")) {
+    const opt = document.createElement("option");
+    opt.value = t.task_id;
+    opt.textContent = `${t.filename} · ${t.task_id.slice(0, 8)}…`;
+    sel.appendChild(opt);
+  }
+  if ([...sel.options].some(o => o.value === current)) sel.value = current;
+  $("traceBtn").disabled = !sel.value || !$("traceId").value;
+}
+
+$("traceTask").onchange = async () => {
+  const tid = $("traceTask").value;
+  const traceSel = $("traceId");
+  const msg = $("traceMsg");
+  $("traceResult").textContent = "";
+  traceSel.innerHTML = '<option value="">选择 trace_id…</option>';
+  traceSel.disabled = true;
+  $("traceBtn").disabled = true;
+  msg.className = "msg";
+  msg.textContent = "";
+  if (!tid) return;
+  msg.textContent = "正在核验成品并读取 trace 列表…";
+  try {
+    const r = await api("GET", `/api/tasks/${tid}/traces`);
+    msg.textContent = "";
+    for (const t of r.traces) {
+      const opt = document.createElement("option");
+      opt.value = t.trace_id;
+      const flags = [];
+      if (t.has_conflicting_event_ids) flags.push("event_id 冲突");
+      if (t.has_parent_cycle) flags.push("成环");
+      opt.textContent = `${t.trace_id} · ${t.event_count} 事件 · ${t.error_records} 错误`
+        + (flags.length ? ` · ⚠ ${flags.join("/")}` : "");
+      traceSel.appendChild(opt);
+    }
+    if (!r.traces.length) {
+      msg.className = "msg err";
+      msg.textContent = "该成品中没有 JSONL 事件记录。";
+    }
+    traceSel.disabled = !r.traces.length;
+    $("traceBtn").disabled = !traceSel.value;
+  } catch (e) {
+    msg.className = "msg err";
+    msg.textContent = "无法读取成品: " + e.message;
+  }
+};
+
+$("traceId").onchange = () => {
+  $("traceBtn").disabled = !$("traceId").value;
+};
+
+function eventCard(n) {
+  const classes = ["evt"];
+  if (n.error) classes.push("err");
+  if (n.branch_first_error) classes.push("first");
+  if (!n.path_complete) classes.push("incomplete");
+  const tags = [];
+  if (n.branch_first_error) tags.push('<span class="tag first">本分支最早错误</span>');
+  else if (n.error) tags.push('<span class="tag error">error</span>');
+  if (!n.path_complete) tags.push('<span class="tag warn">父链缺失</span>');
+  if (n.occurrences > 1) tags.push(`<span class="tag dim">合并 ${n.occurrences} 条</span>`);
+  if (n.missing_parent_id) tags.push('<span class="tag warn">缺父事件</span>');
+  const extra = Object.keys(n.extra || {}).length
+    ? `<div class="muted mono">${esc(JSON.stringify(n.extra))}</div>` : "";
+  return `<div class="${classes.join(" ")}">
+      <div class="badges">${tags.join("")}</div>
+      <div><b>${esc(n.event_id)}</b> <span class="muted">· ${esc(n.node)}</span></div>
+      <div class="muted mono">status: ${esc(n.status)} · time: ${fmtTime(n.time)}</div>
+      <div class="muted mono">parent: ${n.parent_id === null ? "—" : esc(n.parent_id)}</div>
+      ${extra}
+      ${n.missing_parent_id ? `<div class="children-missing">父事件 ${esc(n.missing_parent_id)} 不在包内，因果链不完整。</div>` : ""}
+    </div>`;
+}
+
+// Iterative renderer: a deeply nested trace must not overflow the JS stack.
+function treeList(eventsById, rootIds) {
+  if (!rootIds.length) return "";
+  let html = "<ul>";
+  const stack = [{ ids: rootIds, i: 0 }];
+  while (stack.length) {
+    const frame = stack[stack.length - 1];
+    if (frame.i >= frame.ids.length) {
+      stack.pop();
+      html += "</ul>";
+      if (stack.length) html += "</li>";
+      continue;
+    }
+    const n = eventsById.get(frame.ids[frame.i++]);
+    html += "<li>" + eventCard(n);
+    const kids = n.children_ids || [];
+    if (kids.length) { html += "<ul>"; stack.push({ ids: kids, i: 0 }); }
+    else { html += "</li>"; }
+  }
+  return html;
+}
+
+$("traceBtn").onclick = async () => {
+  const tid = $("traceTask").value, traceId = $("traceId").value;
+  if (!tid || !traceId) return;
+  const msg = $("traceMsg"), out = $("traceResult");
+  $("traceBtn").disabled = true;
+  out.textContent = "";
+  msg.className = "msg";
+  msg.textContent = "正在按登记值复核成品并分析因果链…";
+  try {
+    const r = await api("GET",
+      `/api/tasks/${tid}/traces/${encodeURIComponent(traceId)}`);
+    msg.className = "msg ok";
+    msg.textContent = "";
+    const cls = r.unique_first_error ? "" :
+      (r.status === "multiple_independent_branches" || r.status === "incomplete"
+        ? "warn" : "bad");
+    const notes = r.notes.map(n => `<li>${esc(n)}</li>`).join("");
+    out.innerHTML = `
+      <div class="trace-summary">
+        <div>trace_id: <span class="mono">${esc(r.trace_id)}</span> ·
+          ${r.event_count} 个事件 · ${r.node_count} 个节点 ·
+          成品已按登记大小与 SHA-256 核验</div>
+        <div class="${cls}">${esc(r.conclusion)}</div>
+        <ul>${notes}</ul>
+        <div class="muted">${esc(r.node_clock_note)}</div>
+        ${r.first_errors.length ? `
+        <div class="muted">各分支最早错误：
+          ${r.first_errors.map(e => `<span class="mono">${esc(e.event_id)}</span>@${esc(e.node)}`
+            + (e.path_complete ? "" : "（父链缺失）")).join("；")}</div>` : ""}
+      </div>
+      <div class="tree">${treeList(new Map(r.events.map(e => [e.event_id, e])), r.root_ids)}</div>`;
+  } catch (e) {
+    msg.className = "msg err";
+    msg.textContent = "分析失败（未返回部分结果）: " + e.message;
+  } finally {
+    $("traceBtn").disabled = false;
+  }
+};
 </script>
 </body>
 </html>

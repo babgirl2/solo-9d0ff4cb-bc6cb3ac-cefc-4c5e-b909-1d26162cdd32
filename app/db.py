@@ -8,6 +8,7 @@ mutation is a single statement, hence atomic.
 from __future__ import annotations
 
 import sqlite3
+import time
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -38,9 +39,20 @@ def connect(db_path) -> sqlite3.Connection:
         str(db_path), timeout=30.0, isolation_level=None, check_same_thread=False
     )
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=FULL")
+    # busy_timeout must be set before any statement that can contend: two
+    # processes starting at once both try to switch a brand-new database to
+    # WAL, and the loser retries for up to 30 s instead of failing.
     conn.execute("PRAGMA busy_timeout=30000")
+    for attempt in range(50):
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            break
+        except sqlite3.OperationalError:
+            if attempt == 49:
+                conn.close()
+                raise
+            time.sleep(0.1)
+    conn.execute("PRAGMA synchronous=FULL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
